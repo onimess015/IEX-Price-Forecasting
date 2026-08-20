@@ -1,6 +1,6 @@
-# Running the improved pipeline
+# Running the Forecasting Pipeline
 
-The original notebook is preserved unchanged. `run_forecast.py` is a corrected, reproducible command-line version of the same RTM forecasting workflow.
+The original notebook is preserved as a historical reference. `run_forecast.py` is the production-grade, reproducible command-line pipeline.
 
 ## Setup
 
@@ -10,20 +10,29 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-The current workspace already has compatible packages installed, so setup can be skipped there.
-
-## Run
+## Run Training & Evaluation
 
 ```powershell
 python run_forecast.py
 ```
 
-This reads `price_data.csv`, trains deterministic Random Forest and XGBoost regressors, prints MAE/RMSE/MAPE/R2, and writes `Forecast_RF.csv` and `Forecast_XGB.csv`.
+This performs:
+1. Deterministic data cleaning and chronological forward-filling.
+2. 96-block time-series lag and exogenous feature construction.
+3. Benchmarking against a Naive Persistence Baseline (Previous-Day Same-Block).
+4. Model fitting for Random Forest (Bagging) and XGBoost (Boosting).
+5. Chronological holdout evaluation (final 96 blocks) and multi-day walk-forward validation.
+6. Exporting `Forecast_Baseline.csv`, `Forecast_RF.csv`, `Forecast_XGB.csv`, and model artifacts to `models/`.
 
-Useful options:
+### CLI Options
 
 ```powershell
-python run_forecast.py --estimators 50 --train-days 30 --test-blocks 96
+# Fast run with fewer estimators and 7-day walk-forward validation
+python run_forecast.py --estimators 100 --train-days 92 --test-blocks 96 --walk-forward-days 7
 ```
 
-The pipeline fixes the original notebook's hard-coded input path, undefined evaluation call, unsafe percentage-error calculation, brittle positional feature construction, and missing reproducibility settings.
+## Run Dashboard
+
+```powershell
+python -m streamlit run streamlit_app.py
+```

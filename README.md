@@ -1,140 +1,146 @@
-# ⚡ IEX RTM Price Forecasting
+# ⚡ IEX RTM Price Forecasting: Bagging vs. Boosting Benchmark
 
-An end-to-end machine learning project that estimates Indian Energy Exchange (IEX) Real Time Market (RTM) electricity prices.
+An end-to-end machine learning pipeline and interactive analytics dashboard that forecasts Indian Energy Exchange (IEX) Real-Time Market (RTM) electricity prices for 15-minute time blocks.
 
-> 🎯 **In simple words:** this project looks at historical electricity prices, market bids, demand, and time patterns, then estimates what the RTM price looked like for a selected 15-minute time block.
+> 🎯 **Executive Summary**: This project benchmarks **Bagging (Random Forest)** and **Boosting (XGBoost)** regressors against a **Naive Persistence Baseline** on historical 15-minute IEX electricity market records (prices, day-ahead cleared variables, bids, demand, and calendar signals). It features deterministic time-series preprocessing, rigorous chronological and walk-forward validation, price spike diagnostics, and an interactive Streamlit dashboard.
 
-IEX is a technology-based power exchange that supports physical electricity delivery and competitive price discovery. This repository is an educational forecasting demo built with historical data; it is not a live trading or bidding system.
+---
 
-The project compares two saved models:
-
-- Random Forest, a bagging model
-- XGBoost, a boosting model
-
-It includes a Streamlit dashboard for exploring market data, viewing forecasts, comparing model accuracy, and understanding important model inputs.
-
-## 🧭 Understanding Flow
+## 🧭 System Architecture & Data Flow
 
 ```mermaid
-flowchart LR
-	A[Historical IEX RTM data] --> B[Clean missing and text values]
-	B --> C[Create time, holiday, previous-day, and previous-week features]
-	C --> D[Train Random Forest and XGBoost]
-	D --> E[Test on the final 96 time blocks]
-	E --> F[Save models and forecast CSV files]
-	F --> G[Open Streamlit dashboard]
-	G --> H[Compare actual and predicted prices]
+flowchart TD
+    A["Historical IEX Data (10,656 rows / 111 days)"] --> B["Deterministic Preprocessing<br/>(Chronological Forward Fill, No Future Leakage)"]
+    B --> C["Feature Engineering<br/>(Lags: PD, SDLW | Exogenous DAM | Calendar Dummies)"]
+    C --> D["Benchmarking & Evaluation"]
+    D --> E1["Naive Baseline (Previous-Day Same-Block)"]
+    D --> E2["Random Forest Regressor (Bagging)"]
+    D --> E3["XGBoost Regressor (Boosting)"]
+    E1 & E2 & E3 --> F["Model Evaluation<br/>(Holdout Final 96 Blocks + 7-Day Walk-Forward)"]
+    F --> G["Artifact Export<br/>(RF.joblib, XGB.joblib, metrics.json, Forecast CSVs)"]
+    G --> H["Interactive Streamlit Dashboard (5 Analysis Modules)"]
 ```
 
-### 🔍 What Happens At Each Step?
+---
 
-1. **Collect data:** The project starts with historical 15-minute records such as RTM price, day-ahead price, bids, and demand.
-2. **Clean data:** Text values are converted to numbers, invalid values are handled, and missing values are filled using nearby historical values.
-3. **Build useful inputs:** The pipeline adds weekend/holiday information and looks back one day and one week to capture repeated market patterns.
-4. **Train models:** Random Forest and XGBoost learn relationships between these inputs and `RTM_Price`.
-5. **Test fairly:** The final 96 time blocks are kept as a chronological test period instead of randomly shuffling time-series rows.
-6. **Show results:** The dashboard displays prices, errors, charts, feature importance, and downloadable CSV files.
+## 🔬 Methodology & Feature Availability Audit
 
-## 🚀 Open The Dashboard
+In the Indian electricity market:
+- **Day-Ahead Market (DAM)** is cleared on Day $D-1$ (~14:00) for all 96 blocks of Day $D$. Therefore, Day $D$ DAM prices and bids are **strictly exogenous and known before RTM trading on Day $D$**.
+- **Real-Time Market (RTM)** is cleared in 15-minute gate sessions. Same-period RTM prices/bids are not known ahead of time; only historical lags ($D-1$ and $D-7$) are used.
 
+### Feature Availability Matrix
+| Feature | Source | Horizon | Availability at RTM Gate | Data Leakage Risk? |
+| :--- | :--- | :--- | :--- | :--- |
+| `DAM_Price` | Day-Ahead Market | Day $D$, Block $T$ | Available (Cleared Day $D-1$) | ❌ No |
+| `DAM_Purchase_Bid` | Day-Ahead Market | Day $D$, Block $T$ | Available (Cleared Day $D-1$) | ❌ No |
+| `DAM_Selling_Bid` | Day-Ahead Market | Day $D$, Block $T$ | Available (Cleared Day $D-1$) | ❌ No |
+| `RTM_Price_PD` | Real-Time Market | Day $D-1$, Block $T$ | Historical (24h prior) | ❌ No |
+| `RTM_Price_SDLW` | Real-Time Market | Day $D-7$, Block $T$ | Historical (7 days prior) | ❌ No |
+| `RTM_Purchase_Bid_PD / SDLW` | Real-Time Market | Day $D-1$ / $D-7$ | Historical | ❌ No |
+| `RTM_Selling_Bid_PD / SDLW` | Real-Time Market | Day $D-1$ / $D-7$ | Historical | ❌ No |
+| `Demand_PD / SDLW` | Grid Demand | Day $D-1$ / $D-7$ | Historical | ❌ No |
+| `TimeblockId_1..96` | Calendar | Day $D$, Block $T$ | Deterministic 15-min index | ❌ No |
+| `HolidayId_0..2` | Calendar | Day $D$ | Deterministic (Weekday/Weekend/Holiday) | ❌ No |
+
+---
+
+## 🏆 Benchmark & Evaluation Results
+
+### 1. Chronological Holdout Test (Final 96 Blocks / Jan 19, 2021)
+Evaluates performance on the standard holdout day:
+
+| Model | MAE (₹/MWh) | RMSE (₹/MWh) | MAPE (%) | $R^2$ Score |
+| :--- | :---: | :---: | :---: | :---: |
+| **Naive Baseline (Previous-Day Same-Block)** | **₹ 431.57** | **₹ 655.42** | **10.98%** | **0.801** |
+| **XGBoost (Boosting)** | ₹ 621.88 | ₹ 922.27 | 13.72% | 0.605 |
+| **Random Forest (Bagging)** | ₹ 648.73 | ₹ 907.01 | 14.31% | 0.618 |
+
+> *Observation*: On quiet, repetitive market days where Day $D$ mirrors Day $D-1$, persistence baselines perform strongly. Multi-day walk-forward testing is necessary to evaluate regime shifts and volatility.
+
+### 2. Multi-Day Walk-Forward Validation (7 Out-of-Sample Days)
+Rolling evaluation across 672 chronological 15-minute blocks (7 consecutive test days):
+
+| Model | Mean MAE (₹/MWh) | Mean RMSE (₹/MWh) | Mean $R^2$ Score | Outperformed Baseline Days |
+| :--- | :---: | :---: | :---: | :---: |
+| **Naive Baseline (PD)** | ₹ 503.65 | ₹ 732.92 | 0.326 | — |
+| **Random Forest (Bagging)** | ₹ 461.37 | ₹ 648.90 | 0.503 | 6 / 7 Days |
+| **XGBoost (Boosting)** | **₹ 448.93** | **₹ 638.99** | **0.521** | **6 / 7 Days** |
+
+> *Key Takeaway*: Across multi-day market dynamics (including high-volatility price spike periods), **XGBoost achieves an ~11% lower error and significantly higher explanatory power ($R^2 = 0.521$ vs $0.326$) than the naive heuristic**.
+
+---
+
+## 🖥️ Streamlit Dashboard Modules
+
+Launch the interactive application:
 ```powershell
 python -m streamlit run streamlit_app.py
 ```
 
-Then open the local URL shown by Streamlit, usually `http://localhost:8501`.
+The application is structured into 5 core analytical sections:
+1. **Market Overview**: High-level market KPIs, interactive price timelines (RTM vs DAM), and Demand vs Price correlation scatter plots.
+2. **Forecast Lab**: Single-block historical replay with transparent input inspection, full 96-block intraday curve comparison, and single-day error tracking.
+3. **Model Performance**: Multi-model benchmark metrics, 7-day walk-forward comparison, residual error distributions, and holdout actual vs predicted charts.
+4. **Market Drivers**: Relative feature importance rankings (native tree attribution), 24-hour diurnal profile curves, and DAM-RTM spread distribution.
+5. **Price Spike & Error Analysis**:
+   - **95th Percentile Spike Analysis** (quantifies model error on extreme price regimes $\ge ₹ 4,500$ / MWh).
+   - **"Where Does the Model Fail?"**: Ranked Top-10 largest prediction errors table.
+   - **Data Explorer**: Filterable historical table and CSV export.
 
-## 🧪 Run The Forecast Pipeline
+---
 
-The saved models are already included in `models/`. To rebuild them and regenerate forecast files:
+## 🚀 Quickstart & Reproduction
 
-```powershell
-python run_forecast.py
-```
-
-This reads `price_data.csv`, prepares features, trains both models, evaluates them on the last 96 time blocks, saves the models, and writes `Forecast_RF.csv` and `Forecast_XGB.csv`.
-
-## 📦 Install Dependencies
-
+### 1. Environment Setup
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-## 🗃️ What The Data Contains
-
-`price_data.csv` contains historical 15-minute market records with:
-
-- Date and time block
-- Day-ahead market price
-- RTM price
-- Purchase and selling bids
-- Electricity demand
-
-The pipeline adds weekend and holiday information and creates previous-day and previous-week features. It then converts time block and holiday values into numeric model inputs.
-
-### Important Input Terms
-
-| Term             | Easy meaning                                                             |
-| ---------------- | ------------------------------------------------------------------------ |
-| **RTM Price**    | The electricity price in the Real Time Market for a 15-minute block.     |
-| **DAM Price**    | The price from the Day-Ahead Market.                                     |
-| **Purchase Bid** | How much electricity buyers are offering to buy.                         |
-| **Selling Bid**  | How much electricity sellers are offering to sell.                       |
-| **Demand**       | The amount of electricity needed at that time.                           |
-| **TimeblockId**  | The 15-minute position within a day, from 1 to 96.                       |
-| **MWh**          | Megawatt-hour, the electricity quantity unit used for the price display. |
-
-## 📊 How To Read The Dashboard
-
-- **Actual:** the recorded historical RTM price.
-- **Predicted:** the price estimated by the selected model.
-- **Difference:** the gap between actual and predicted price. Smaller is better.
-- **Price Forecast chart:** when the actual and predicted lines stay close, the model followed the market movement well.
-- **Feature Importance:** longer bars show inputs that the model used more heavily when making estimates.
-
-## 🏆 Current Model Results
-
-| Model         |    MAE |   RMSE |    R2 |
-| ------------- | -----: | -----: | ----: |
-| Random Forest | 655.22 | 914.98 | 0.611 |
-| XGBoost       | 600.03 | 871.85 | 0.647 |
-
-Lower MAE and RMSE mean smaller price errors. An R2 value closer to 1 means the model follows price movement more closely. These results describe this project's historical test period and do not guarantee future market performance.
-
-### Metric Meanings
-
-- **MAE:** average size of the price error. Lower is better.
-- **RMSE:** error score that penalizes large mistakes more strongly. Lower is better.
-- **R2:** how closely the model follows price movement. Closer to 1 is better.
-- **MAPE:** average percentage error, also shown by the pipeline output.
-
-## 🗂️ Project Files
-
-```text
-streamlit_app.py                              Streamlit dashboard
-run_forecast.py                               Training and evaluation pipeline
-price_data.csv                                Historical RTM/IEX dataset
-LD_Price_Forecast_Bagging_Boosting_Ensembles.ipynb  Original analysis notebook
-models/                                       Saved models and metadata
-Forecast_RF.csv                               Random Forest predictions
-Forecast_XGB.csv                              XGBoost predictions
-requirements.txt                              Python dependencies
+### 2. Run Training Pipeline & Validation
+```powershell
+python run_forecast.py
+```
+*Optional parameters:*
+```powershell
+# Custom walk-forward days or training window
+python run_forecast.py --walk-forward-days 7 --estimators 200 --train-days 92
 ```
 
-## 💡 Why This Project Matters
+### 3. Start Dashboard
+```powershell
+python -m streamlit run streamlit_app.py
+```
 
-This is a sample/demo project built to show how ML-driven price forecasting can support real-time market decisions:
+---
 
-- ⚠️ Anticipate possible price spikes.
-- ⏱️ Support better buy/sell timing decisions.
-- 📉 Spot relationships between demand, bids, and price.
-- 🔎 Compare model estimates with recorded market outcomes.
+## 📁 Repository Structure
 
-## ⚠️ Important Note
+```text
+├── run_forecast.py             # Deterministic pipeline, lag engineering, baselines & training
+├── streamlit_app.py            # 5-module recruiter-friendly Streamlit dashboard
+├── app.py                      # Compatibility entrypoint proxy
+├── price_data.csv              # Historical IEX dataset (10,656 rows, 111 complete days)
+├── models/
+│   ├── RF.joblib               # Serialized Random Forest model
+│   ├── XGB.joblib              # Serialized XGBoost model
+│   ├── metrics.json            # Evaluated benchmark metrics
+│   ├── feature_columns.json    # Exact feature schema definition
+│   └── walk_forward_metrics.json # 7-day walk-forward validation logs
+├── Forecast_Baseline.csv       # Naive baseline predictions
+├── Forecast_RF.csv             # Random Forest predictions
+├── Forecast_XGB.csv            # XGBoost predictions
+├── requirements.txt            # Dependency requirements
+└── README.md                   # Technical documentation
+```
 
-This is a sample/demo project built to show how machine learning price forecasting can support real-time market decisions. It uses historical data and does not connect to a live IEX feed. A production system would need fresh data, monitoring, access controls, and regular model validation.
+---
 
-## 🌐 Reference
+## ⚠️ Limitations & Technical Honesty
 
-General IEX market context is based on the [Indian Energy Exchange website](https://www.iexindia.com/). The model results and dataset in this repository are local project artifacts and should be evaluated separately from current live market information.
+1. **Exogenous Input Availability**: Live real-time forecasting requires streaming Day-Ahead Market clearing feeds and grid demand estimates prior to gate closure.
+2. **Extreme Price Spikes**: Unscheduled generation outages or sudden transmission congestion can cause sharp price spikes that historical tree regressors tend to underestimate.
+3. **Educational Demo**: This project is built for educational demonstration and market analysis; live commercial trading requires real-time SCADA integration, bidding automation, and risk controls.
+
