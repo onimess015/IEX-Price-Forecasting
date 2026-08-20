@@ -8,6 +8,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from sklearn.metrics import mean_absolute_error
+from xgboost import XGBRegressor
 
 from run_forecast import build_features, load_data
 
@@ -23,7 +24,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Custom CSS for recruiter-friendly, polished UI
+# Custom CSS for modern dark palette
 st.markdown(
     """
     <style>
@@ -59,17 +60,16 @@ def load_project_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
     """Load preprocessed market data and lag features."""
     if not DATA_PATH.exists():
         raise FileNotFoundError("price_data.csv not found in the workspace root.")
-    data = load_data(DATA_PATH)
+    data = load_data(DATA_PATH, verbose=False)
     features, target = build_features(data)
     return data, features, target
 
 
 @st.cache_resource
-def load_project_models() -> tuple[dict, dict, list[str], dict]:
-    """Load model artifacts, schema, metrics, and walk-forward logs."""
+def load_project_models() -> tuple[dict, dict, list[str]]:
+    """Load model artifacts, schema, and metrics."""
     required = [
         MODEL_DIR / "RF.joblib",
-        MODEL_DIR / "XGB.joblib",
         MODEL_DIR / "metrics.json",
         MODEL_DIR / "feature_columns.json",
     ]
@@ -79,13 +79,23 @@ def load_project_models() -> tuple[dict, dict, list[str], dict]:
             f"Missing model artifacts: {', '.join(missing)}. Run 'python run_forecast.py' first."
         )
 
-    models = {name: joblib.load(MODEL_DIR / f"{name}.joblib") for name in ("RF", "XGB")}
+    # Load RF
+    rf_model = joblib.load(MODEL_DIR / "RF.joblib")
+
+    # Load XGB via native .ubj format if available, fallback to joblib
+    xgb_model = XGBRegressor()
+    if (MODEL_DIR / "XGB.ubj").exists():
+        xgb_model.load_model(MODEL_DIR / "XGB.ubj")
+    elif (MODEL_DIR / "XGB.joblib").exists():
+        xgb_model = joblib.load(MODEL_DIR / "XGB.joblib")
+    else:
+        raise FileNotFoundError("Missing XGBoost model artifact (XGB.ubj or XGB.joblib).")
+
+    models = {"RF": rf_model, "XGB": xgb_model}
     metrics = json.loads((MODEL_DIR / "metrics.json").read_text(encoding="utf-8"))
     feature_columns = json.loads((MODEL_DIR / "feature_columns.json").read_text(encoding="utf-8"))
 
-    wf_path = MODEL_DIR / "walk_forward_metrics.json"
-    wf_metrics = json.loads(wf_path.read_text(encoding="utf-8")) if wf_path.exists() else {}
-    return models, metrics, feature_columns, wf_metrics
+    return models, metrics, feature_columns
 
 
 st.markdown(
@@ -105,7 +115,7 @@ st.markdown(
 # Load data and artifacts
 try:
     data, features, target = load_project_data()
-    models, metrics, feature_columns, wf_metrics = load_project_models()
+    models, metrics, feature_columns = load_project_models()
 except FileNotFoundError as error:
     st.error(f"⚠️ {error}")
     st.stop()
@@ -118,12 +128,28 @@ if list(features.columns) != feature_columns:
     st.error("⚠️ Feature schema changed. Please run 'python run_forecast.py' to update saved artifacts.")
     st.stop()
 
+# Align usable dates
 usable_dates = data.loc[target.index, ["Date", "TimeblockId"]].copy()
 usable_dates["Timestamp"] = usable_dates["Date"] + pd.to_timedelta(
     (usable_dates["TimeblockId"] - 1) * 15, unit="m"
 )
 
-# Sidebar Controls
+# Option A: Read-only Data Viewer
+with st.expander("📂 View Input Data", expanded=False):
+    st.caption("Inspect the historical 15-minute IEX market dataset used for feature construction.")
+    st.dataframe(data, width="stretch", height=320)
+    st.download_button(
+        "📥 Download Raw Dataset (CSV)",
+        data.to_csv(index=False),
+        "price_data.csv",
+        "text/csv",
+        key="download_raw_csv",
+    )
+
+# Sidebar Controls with bounded dates
+min_historical_date = data["Date"].min().date()
+max_historical_date = data["Date"].max().date()
+
 with st.sidebar:
     st.header("⚙️ Forecast Replay Controls")
     model_choice = st.selectbox(
@@ -137,13 +163,12 @@ with st.sidebar:
         help="Select the forecasting model to inspect.",
     )
 
-    available_dates = usable_dates["Date"].dt.date.drop_duplicates().tolist()
     selected_date = st.date_input(
         "Historical Date",
-        value=available_dates[-1],
-        min_value=available_dates[0],
-        max_value=available_dates[-1],
-        help="Select a date from the historical dataset.",
+        value=max_historical_date,
+        min_value=min_historical_date,
+        max_value=max_historical_date,
+        help="Select a date available in the historical dataset.",
     )
 
     available_blocks = (
@@ -151,13 +176,24 @@ with st.sidebar:
         .astype(int)
         .tolist()
     )
-    selected_block = (
-        st.selectbox("15-Minute Time Block (1-96)", available_blocks, index=min(47, len(available_blocks) - 1))
-        if available_blocks
-        else None
-    )
 
-    st.caption("ℹ️ **Historical Replay**: Simulates single-block inference using historical features available at gate closure.")
+    if not available_blocks:
+        st.warning(
+            "⚠️ No usable feature row exists for this date (it may fall within the first 7 days, "
+            "which are reserved for lag-feature warm-up)."
+        )
+        selected_block = None
+    else:
+        selected_block = st.selectbox(
+            "15-Minute Time Block (1-96)",
+            available_blocks,
+            index=min(47, len(available_blocks) - 1),
+        )
+
+    st.caption(
+        "ℹ️ **Historical Replay**: Reconstructs single-block inference using historical "
+        "and Day-Ahead market signals available at gate closure."
+    )
 
 # 5 Main Tabs
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
@@ -207,7 +243,7 @@ with tab1:
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 margin=dict(l=20, r=20, t=30, b=20),
             )
-            st.plotly_chart(fig_ts, use_container_width=True)
+            st.plotly_chart(fig_ts, width="stretch")
 
     with col_rel:
         with st.container(border=True):
@@ -222,7 +258,7 @@ with tab1:
                 template="plotly_dark",
             )
             fig_scatter.update_layout(height=380, margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_scatter, use_container_width=True)
+            st.plotly_chart(fig_scatter, width="stretch")
 
 # ---------------------------------------------------------
 # TAB 2: FORECAST LAB
@@ -238,7 +274,7 @@ with tab2:
     )
 
     if selected_matches.empty:
-        st.warning("No complete feature record available for the selected date and time block.")
+        st.warning("Please select a valid historical date and 15-minute time block in the sidebar.")
     else:
         row_idx = selected_matches.index[0]
         actual_val = float(target.loc[row_idx])
@@ -247,7 +283,7 @@ with tab2:
         # Predict selected block
         if model_choice == "Baseline":
             pred_val = float(features.loc[row_idx, "RTM_Price_PD"])
-            model_name = "Naive Baseline (Previous-Day)"
+            model_name = "Naive Baseline (Previous-Day Same-Block)"
         else:
             model_obj = models[model_choice]
             pred_val = float(model_obj.predict(features.loc[[row_idx], feature_columns])[0])
@@ -272,7 +308,6 @@ with tab2:
         day_features = features.loc[day_indices, feature_columns]
         day_actual = target.loc[day_indices].to_numpy()
         day_time = usable_dates.loc[day_indices, "Timestamp"]
-        day_blocks = usable_dates.loc[day_indices, "TimeblockId"].to_numpy()
 
         if model_choice == "Baseline":
             day_pred = features.loc[day_indices, "RTM_Price_PD"].to_numpy()
@@ -293,9 +328,8 @@ with tab2:
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 margin=dict(l=20, r=20, t=30, b=20),
             )
-            st.plotly_chart(fig_day, use_container_width=True)
+            st.plotly_chart(fig_day, width="stretch")
 
-            # Single-day metrics summary
             day_mae = float(np.mean(np.abs(day_actual - day_pred)))
             day_rmse = float(np.sqrt(np.mean((day_actual - day_pred) ** 2)))
             st.caption(f"📊 **Day Performance ({selected_date})**: MAE = ₹ {day_mae:.2f} / MWh | RMSE = ₹ {day_rmse:.2f} / MWh")
@@ -305,53 +339,76 @@ with tab2:
 # ---------------------------------------------------------
 with tab3:
     with st.container(border=True):
-        st.subheader("Model Evaluation on Chronological Test Period (Final 96 Blocks)")
-        st.caption("Standard holdout evaluation comparing the Bagging and Boosting models against the Naive Baseline.")
+        st.subheader("Model Evaluation on Chronological Holdout (Final 96 Blocks / Jan 19, 2021)")
+        st.caption("Standard holdout evaluation comparing Bagging (RF) and Boosting (XGB) against the Naive Persistence Baseline.")
 
         perf_rows = []
-        for m_key, m_name in [("Baseline", "Naive Baseline (Prev-Day Same-Block)"), ("RF", "Random Forest (Bagging)"), ("XGB", "XGBoost (Boosting)")]:
+        for m_key, m_name in [
+            ("Baseline", "Naive Baseline (Previous-Day Same-Block)"),
+            ("RF", "Random Forest (Bagging)"),
+            ("XGB", "XGBoost (Boosting)"),
+        ]:
             if m_key in metrics:
-                row = {"Model": m_name, "MAE (₹/MWh)": metrics[m_key]["MAE"], "RMSE (₹/MWh)": metrics[m_key]["RMSE"], "MAPE (%)": metrics[m_key]["MAPE"], "R² Score": metrics[m_key]["R2"]}
+                row = {
+                    "Model": m_name,
+                    "MAE (₹/MWh)": metrics[m_key]["MAE"],
+                    "RMSE (₹/MWh)": metrics[m_key]["RMSE"],
+                    "MAPE (%)": metrics[m_key]["MAPE"],
+                    "R² Score": metrics[m_key]["R2"],
+                }
                 perf_rows.append(row)
 
         perf_df = pd.DataFrame(perf_rows)
         st.dataframe(
-            perf_df.style.format({"MAE (₹/MWh)": "{:.2f}", "RMSE (₹/MWh)": "{:.2f}", "MAPE (%)": "{:.2f}%", "R² Score": "{:.3f}"}),
-            use_container_width=True,
+            perf_df.style.format({
+                "MAE (₹/MWh)": "₹ {:.2f}",
+                "RMSE (₹/MWh)": "₹ {:.2f}",
+                "MAPE (%)": "{:.2f}%",
+                "R² Score": "{:.3f}",
+            }),
+            width="stretch",
             hide_index=True,
         )
 
-    # Walk-forward summary if available
-    if wf_metrics:
+    # Multi-day Walk-Forward Summary & Distribution Table
+    if "daily" in metrics and len(metrics["daily"]) > 0:
         with st.container(border=True):
-            st.subheader("7-Day Walk-Forward Validation Summary")
-            st.caption("Multi-day out-of-sample rolling evaluation across 672 chronological blocks (7 days).")
+            st.subheader(f"Multi-Day Walk-Forward Evaluation ({len(metrics['daily'])} Test Days)")
+            st.caption("Rolling out-of-sample backtest across consecutive days with varied market volatility.")
 
-            wf_summary = []
-            for m_key, m_label in [("Baseline", "Naive Baseline"), ("RF", "Random Forest"), ("XGB", "XGBoost")]:
-                if m_key in wf_metrics:
-                    maes = [m["MAE"] for m in wf_metrics[m_key]]
-                    rmses = [m["RMSE"] for m in wf_metrics[m_key]]
-                    r2s = [m["R2"] for m in wf_metrics[m_key]]
-                    wf_summary.append({
-                        "Model": m_label,
-                        "Mean Walk-Forward MAE": np.mean(maes),
-                        "Mean Walk-Forward RMSE": np.mean(rmses),
-                        "Mean Walk-Forward R²": np.mean(r2s),
-                        "Outperformed Baseline Days": f"{sum(m_mae < b_mae for m_mae, b_mae in zip(maes, [m['MAE'] for m in wf_metrics['Baseline']]))} / {len(maes)}" if m_key != "Baseline" else "N/A",
-                    })
+            daily_df = []
+            for d in metrics["daily"]:
+                daily_df.append({
+                    "Date": d["date"],
+                    "Baseline MAE (₹)": d["Baseline"]["MAE"],
+                    "RF MAE (₹)": d["RF"]["MAE"],
+                    "XGBoost MAE (₹)": d["XGB"]["MAE"],
+                    "XGBoost R²": d["XGB"]["R2"],
+                })
+            df_daily_table = pd.DataFrame(daily_df)
 
             st.dataframe(
-                pd.DataFrame(wf_summary).style.format({
-                    "Mean Walk-Forward MAE": "₹ {:.2f}",
-                    "Mean Walk-Forward RMSE": "₹ {:.2f}",
-                    "Mean Walk-Forward R²": "{:.3f}",
+                df_daily_table.style.format({
+                    "Baseline MAE (₹)": "₹ {:.2f}",
+                    "RF MAE (₹)": "₹ {:.2f}",
+                    "XGBoost MAE (₹)": "₹ {:.2f}",
+                    "XGBoost R²": "{:.3f}",
                 }),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
-    # Holdout Forecast Visuals & Residuals
+            # Summary stats
+            if "walk_forward_summary" in metrics:
+                wf_sum = metrics["walk_forward_summary"]
+                st.markdown(
+                    f"**Walk-Forward Averages Across {len(metrics['daily'])} Days:** "
+                    f"Baseline MAE = **₹ {wf_sum['Baseline']['mean_mae']:.2f}** | "
+                    f"RF MAE = **₹ {wf_sum['RF']['mean_mae']:.2f}** | "
+                    f"XGBoost MAE = **₹ {wf_sum['XGB']['mean_mae']:.2f}** (Mean $R^2 = {wf_sum['XGB']['mean_r2']:.3f}$)"
+                )
+
+    # Holdout Visuals & Residuals
     col_f1, col_f2 = st.columns(2)
     test_actual = target.iloc[-96:].to_numpy()
     test_pred_xgb = models["XGB"].predict(features.iloc[-96:][feature_columns])
@@ -360,13 +417,13 @@ with tab3:
 
     with col_f1:
         with st.container(border=True):
-            st.subheader("Test Period Actual vs Predicted (Final 96 Blocks)")
+            st.subheader("Holdout Predictions (Final 96 Blocks)")
             fig_test = go.Figure()
             fig_test.add_trace(go.Scatter(x=test_time, y=test_actual, name="Actual", line=dict(color="#10b981", width=2)))
             fig_test.add_trace(go.Scatter(x=test_time, y=test_pred_xgb, name="XGBoost", line=dict(color="#3b82f6", width=1.5, dash="dash")))
             fig_test.add_trace(go.Scatter(x=test_time, y=test_pred_rf, name="Random Forest", line=dict(color="#f59e0b", width=1.5, dash="dot")))
             fig_test.update_layout(height=350, template="plotly_dark", hovermode="x unified", xaxis_title="Time", yaxis_title="Price (₹ / MWh)", margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_test, use_container_width=True)
+            st.plotly_chart(fig_test, width="stretch")
 
     with col_f2:
         with st.container(border=True):
@@ -379,7 +436,7 @@ with tab3:
             fig_res.add_trace(go.Histogram(x=res_df["XGBoost Residual"], name="XGBoost", opacity=0.7, marker_color="#3b82f6"))
             fig_res.add_trace(go.Histogram(x=res_df["Random Forest Residual"], name="Random Forest", opacity=0.7, marker_color="#f59e0b"))
             fig_res.update_layout(barmode="overlay", height=350, template="plotly_dark", xaxis_title="Residual Error (Actual - Pred)", yaxis_title="Count", margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_res, use_container_width=True)
+            st.plotly_chart(fig_res, width="stretch")
 
 # ---------------------------------------------------------
 # TAB 4: MARKET DRIVERS & FEATURE IMPORTANCE
@@ -394,7 +451,7 @@ with tab4:
             imp_series = pd.Series(active_model.feature_importances_, index=feature_columns).nlargest(20).sort_values()
             fig_imp = go.Figure(go.Bar(x=imp_series.values, y=imp_series.index, orientation="h", marker_color="#3b82f6"))
             fig_imp.update_layout(height=480, template="plotly_dark", xaxis_title="Relative Importance Score", margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_imp, use_container_width=True)
+            st.plotly_chart(fig_imp, width="stretch")
 
     with col_hourly:
         with st.container(border=True):
@@ -405,7 +462,7 @@ with tab4:
             fig_hour = go.Figure()
             fig_hour.add_trace(go.Scatter(x=hourly["Hour"], y=hourly["Mean Price"], name="Mean RTM Price", line=dict(color="#10b981", width=2.5)))
             fig_hour.update_layout(height=480, template="plotly_dark", xaxis_title="Hour of Day (0-23)", yaxis_title="Average Price (₹ / MWh)", margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_hour, use_container_width=True)
+            st.plotly_chart(fig_hour, width="stretch")
 
     with st.container(border=True):
         st.subheader("DAM vs RTM Spread Distribution")
@@ -413,13 +470,12 @@ with tab4:
         spread_data = data["RTM_Price"] - data["DAM_Price"]
         fig_spread = px.histogram(spread_data, nbins=60, labels={"value": "Price Spread (RTM - DAM) ₹ / MWh"}, template="plotly_dark", color_discrete_sequence=["#8b5cf6"])
         fig_spread.update_layout(height=280, yaxis_title="Frequency", margin=dict(l=20, r=20, t=30, b=20))
-        st.plotly_chart(fig_spread, use_container_width=True)
+        st.plotly_chart(fig_spread, width="stretch")
 
 # ---------------------------------------------------------
 # TAB 5: PRICE SPIKE & ERROR ANALYSIS
 # ---------------------------------------------------------
 with tab5:
-    # 1. Price Spike Analysis
     spike_threshold = float(np.percentile(data["RTM_Price"], 95))
     with st.container(border=True):
         st.subheader("⚡ Price Spike Analysis (95th Percentile Rule)")
@@ -448,10 +504,10 @@ with tab5:
             sp_c3.metric("Test Period Max Price", f"₹ {test_actual.max():,.2f}")
             sp_c4.metric("Test Set Spike Regime", "Normal / Moderate")
 
-    # 2. Where Does the Model Fail? (Top Errors Table)
+    # 2. Where Does the Model Fail?
     with st.container(border=True):
         st.subheader("🔍 Where Does the Model Fail? (Top 10 Prediction Errors)")
-        st.caption("Transparent inspection of the largest absolute estimation errors on the test set.")
+        st.caption("Transparent inspection of the largest absolute estimation errors on the holdout test set.")
 
         test_df_eval["Abs_Error_XGB"] = (test_df_eval["Actual"] - test_df_eval["Predicted_XGB"]).abs()
         test_df_eval["Pct_Error_XGB"] = (test_df_eval["Abs_Error_XGB"] / test_df_eval["Actual"]) * 100
@@ -475,28 +531,17 @@ with tab5:
                 "Absolute Error (₹)": "₹ {:.2f}",
                 "Relative Error (%)": "{:.2f}%",
             }),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
-    # 3. Filterable Historical Data Explorer & Export
-    with st.container(border=True):
-        st.subheader("📂 Historical Data Explorer & Export")
-        min_d = data["Date"].min().date()
-        max_d = data["Date"].max().date()
-        exp_range = st.date_input("Filter Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
-
-        if isinstance(exp_range, tuple) and len(exp_range) == 2:
-            s_date, e_date = exp_range
-            exp_df = data[data["Date"].dt.date.between(s_date, e_date)].copy()
-        else:
-            exp_df = data.copy()
-
-        st.dataframe(exp_df.head(200), use_container_width=True, hide_index=True)
-        st.download_button(
-            "📥 Download Filtered Data (CSV)",
-            exp_df.to_csv(index=False),
-            "iex_rtm_filtered_data.csv",
-            "text/csv",
-        )
-
+# Honest Demo Context Footer
+with st.container(border=True):
+    st.subheader("💡 Why This Matters (Educational Backtest)")
+    st.markdown(
+        """
+        - **Model Comparison**: See how closely Bagging (Random Forest) and Boosting (XGBoost) reconstruct historical 15-minute RTM electricity prices.
+        - **Exogenous Signals**: Evaluate the predictive value of cleared Day-Ahead Market (DAM) prices, bids, and temporal features against a naive baseline.
+        - **Failure Modes**: Inspect where models succeed and struggle during high-volatility price spike regimes.
+        """
+    )
